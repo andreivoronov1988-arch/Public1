@@ -327,7 +327,6 @@ jobs:
           import android.os.IBinder
           import android.os.Looper
           import android.speech.tts.TextToSpeech
-          import android.speech.tts.UtteranceProgressListener
           import android.speech.tts.Voice
           import android.util.DisplayMetrics
           import android.view.Display
@@ -340,7 +339,6 @@ jobs:
           import com.googlecode.tesseract.android.TessBaseAPI
           import java.io.File
           import java.util.Locale
-          import java.util.concurrent.ConcurrentHashMap
 
           internal class Utt(val name: String?, var text: String)
 
@@ -374,6 +372,7 @@ jobs:
 
           private val MALE_PITCH = floatArrayOf(0.85f, 0.7f, 0.95f, 0.78f)
           private val FEMALE_PITCH = floatArrayOf(1.2f, 1.35f, 1.05f, 1.28f)
+          private val RATES = floatArrayOf(1.0f, 1.25f, 1.5f, 1.8f, 2.1f)
 
           class CaptureService : Service(), TextToSpeech.OnInitListener {
 
@@ -401,6 +400,8 @@ jobs:
               @Volatile private var filterOn = true
               @Volatile private var fastMode = true
               @Volatile private var hq = true
+              @Volatile private var speechRate = 1.5f
+              private var rateIdx = 2
               private var locked = false
               private var started = false
               private var lastSpoken = ""
@@ -409,8 +410,8 @@ jobs:
               private var empties = 0
               private var lastEmpty = false
               private var lastHash = 0
+              private var lastTxt = ""
 
-              private val active = ConcurrentHashMap.newKeySet<String>()
               private var femaleVoices: List<Voice> = emptyList()
               private var maleVoices: List<Voice> = emptyList()
               private var narrator = Prof(null, 1.0f)
@@ -514,11 +515,11 @@ jobs:
               private fun makeBtn(label: String, onClick: (Button) -> Unit): Button {
                   val b = Button(this)
                   b.text = label
-                  b.textSize = 12f
+                  b.textSize = 11f
                   b.isAllCaps = false
                   b.minWidth = 0
                   b.minHeight = 0
-                  b.setPadding(24, 14, 24, 14)
+                  b.setPadding(20, 10, 20, 10)
                   b.setTextColor(Color.WHITE)
                   b.setBackgroundColor(0xCC222222.toInt())
                   b.setOnClickListener { onClick(b) }
@@ -558,10 +559,7 @@ jobs:
                   p.addView(makeBtn("Пауза") { b ->
                       paused = !paused
                       b.text = if (paused) "Дальше" else "Пауза"
-                      if (paused) {
-                          tts?.stop()
-                          active.clear()
-                      }
+                      if (paused) tts?.stop()
                   })
                   p.addView(makeBtn("Замок") { b ->
                       locked = !locked
@@ -579,16 +577,22 @@ jobs:
                   })
                   p.addView(makeBtn("Фильтр: вкл") { b ->
                       filterOn = !filterOn
+                      lastHash = 0
                       b.text = if (filterOn) "Фильтр: вкл" else "Фильтр: выкл"
                   })
                   p.addView(makeBtn("Режим: быстро") { b ->
                       fastMode = !fastMode
                       b.text = if (fastMode) "Режим: быстро" else "Режим: точно"
                   })
-                  p.addView(makeBtn("Точность: высокая") { b ->
+                  p.addView(makeBtn("Точность: макс") { b ->
                       hq = !hq
                       lastHash = 0
-                      b.text = if (hq) "Точность: высокая" else "Точность: обычная"
+                      b.text = if (hq) "Точность: макс" else "Точность: обычная"
+                  })
+                  p.addView(makeBtn("Скорость: " + RATES[rateIdx]) { b ->
+                      rateIdx = (rateIdx + 1) % RATES.size
+                      speechRate = RATES[rateIdx]
+                      b.text = "Скорость: " + RATES[rateIdx]
                   })
                   p.addView(makeBtn("Стоп") { _ -> stopSelf() })
 
@@ -616,19 +620,6 @@ jobs:
                   } else {
                       ttsReady = true
                   }
-                  t.setSpeechRate(1.5f)
-                  t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                      override fun onStart(utteranceId: String?) { }
-                      override fun onDone(utteranceId: String?) {
-                          if (utteranceId != null) active.remove(utteranceId)
-                      }
-                      override fun onError(utteranceId: String?) {
-                          if (utteranceId != null) active.remove(utteranceId)
-                      }
-                      override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                          if (utteranceId != null) active.remove(utteranceId)
-                      }
-                  })
                   try {
                       val all = t.voices
                       if (all != null) {
@@ -663,6 +654,8 @@ jobs:
                       if (api.init(base.absolutePath, "rus")) {
                           api.setPageSegMode(6)
                           api.setVariable("user_defined_dpi", "300")
+                          api.setVariable("preserve_interword_spaces", "1")
+                          api.setVariable("tessedit_char_blacklist", "|[]{}<>~_^`@#&*=+")
                           sharedTess = api
                       } else {
                           toast("Не удалось запустить распознавание текста")
@@ -682,6 +675,18 @@ jobs:
                       }
                       work?.postDelayed(this, 100)
                   }
+              }
+
+              private fun confidence(api: TessBaseAPI): Int {
+                  return try {
+                      (api.javaClass.getMethod("meanConfidence").invoke(api) as Int)
+                  } catch (e: Throwable) {
+                      0
+                  }
+              }
+
+              private fun countCyr(t: String): Int {
+                  return t.count { it in 'А'..'я' || it == 'ё' || it == 'Ё' }
               }
 
               private fun processFrame() {
@@ -717,36 +722,60 @@ jobs:
                   }
                   val crop = Bitmap.createBitmap(full, l, t, w, h)
                   full.recycle()
-                  val scaleF = if (hq) minOf(2.0f, 2400f / w) else 1.0f
+                  val scaleF = if (hq) minOf(2.5f, 3000f / w) else 1.0f
                   val src = if (scaleF > 1.05f) {
                       Bitmap.createScaledBitmap(crop, (w * scaleF).toInt(), (h * scaleF).toInt(), true)
                   } else {
                       crop
                   }
                   if (src !== crop) crop.recycle()
-                  val prepared = if (filterOn) binarize(src) else src
-                  if (prepared !== src) src.recycle()
 
-                  val pw = prepared.width
-                  val ph = prepared.height
+                  val first = if (filterOn) binarize(src, 170) else src
+                  val pw = first.width
+                  val ph = first.height
                   val px = IntArray(pw * ph)
-                  prepared.getPixels(px, 0, pw, 0, 0, pw, ph)
+                  first.getPixels(px, 0, pw, 0, 0, pw, ph)
                   val hh = px.contentHashCode()
                   if (hh == lastHash) {
-                      prepared.recycle()
+                      if (first !== src) first.recycle()
+                      src.recycle()
                       if (lastEmpty) lastSpoken = ""
                       if (!fastMode && pendingRaw.isNotEmpty()) handleText(pendingRaw)
                       return
                   }
                   lastHash = hh
 
-                  api.setImage(prepared)
-                  val raw = api.getUTF8Text() ?: ""
-                  prepared.recycle()
-                  handleText(raw)
+                  var bestText = ""
+                  var bestScore = -1
+                  val passes = if (filterOn && hq) intArrayOf(0, 1, 2, 3) else intArrayOf(0)
+                  for (k in passes) {
+                      val bmp: Bitmap = when (k) {
+                          0 -> first
+                          1 -> binarize(src, 205)
+                          2 -> binarize(src, 140)
+                          else -> grayInverted(src)
+                      }
+                      api.setImage(bmp)
+                      val txt = api.getUTF8Text() ?: ""
+                      val conf = confidence(api)
+                      if (bmp !== first) bmp.recycle()
+                      lastTxt = txt
+                      val cyr = countCyr(txt)
+                      if (cyr >= 3) {
+                          val score = conf * 1000 + cyr
+                          if (score > bestScore) {
+                              bestScore = score
+                              bestText = txt
+                          }
+                          if (conf >= 90) break
+                      }
+                  }
+                  if (first !== src) first.recycle()
+                  src.recycle()
+                  handleText(if (bestText.isEmpty()) lastTxt else bestText)
               }
 
-              private fun binarize(src: Bitmap): Bitmap {
+              private fun binarize(src: Bitmap, thr: Int): Bitmap {
                   val w = src.width
                   val h = src.height
                   val pad = 20
@@ -760,7 +789,40 @@ jobs:
                       for (x in 0 until w) {
                           val c = px[y * w + x]
                           val lum = (Color.red(c) * 299 + Color.green(c) * 587 + Color.blue(c) * 114) / 1000
-                          outPx[(y + pad) * ow + x + pad] = if (lum > 170) Color.BLACK else Color.WHITE
+                          outPx[(y + pad) * ow + x + pad] = if (lum > thr) Color.BLACK else Color.WHITE
+                      }
+                  }
+                  val out = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
+                  out.setPixels(outPx, 0, ow, 0, 0, ow, oh)
+                  return out
+              }
+
+              private fun grayInverted(src: Bitmap): Bitmap {
+                  val w = src.width
+                  val h = src.height
+                  val pad = 20
+                  val ow = w + 2 * pad
+                  val oh = h + 2 * pad
+                  val px = IntArray(w * h)
+                  src.getPixels(px, 0, w, 0, 0, w, h)
+                  val lum = IntArray(w * h)
+                  var mn = 255
+                  var mx = 0
+                  for (i in px.indices) {
+                      val c = px[i]
+                      val l = (Color.red(c) * 299 + Color.green(c) * 587 + Color.blue(c) * 114) / 1000
+                      lum[i] = l
+                      if (l < mn) mn = l
+                      if (l > mx) mx = l
+                  }
+                  val range = maxOf(1, mx - mn)
+                  val outPx = IntArray(ow * oh)
+                  java.util.Arrays.fill(outPx, Color.WHITE)
+                  for (y in 0 until h) {
+                      for (x in 0 until w) {
+                          val v = (lum[y * w + x] - mn) * 255 / range
+                          val g = 255 - v
+                          outPx[(y + pad) * ow + x + pad] = Color.rgb(g, g, g)
                       }
                   }
                   val out = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
@@ -770,7 +832,7 @@ jobs:
 
               private fun handleText(raw: String) {
                   val text = raw.replace("\n", " ").replace(Regex("\\s+"), " ").trim()
-                  val cyr = text.count { it in 'А'..'я' || it == 'ё' || it == 'Ё' }
+                  val cyr = countCyr(text)
                   if (cyr < 3) {
                       showDbg("Текст не найден" + (if (text.isNotEmpty()) ": " + text.take(30) else ""))
                       pending = ""
@@ -853,24 +915,22 @@ jobs:
                   return p
               }
 
+              // Новый титр обрывает текущую озвучку (QUEUE_FLUSH), остальное читается до конца.
               private fun speakAll(items: List<Utt>) {
                   if (items.isEmpty()) return
                   ui.post {
                       val t = tts
                       if (!ttsReady || t == null) return@post
-                      if (active.size >= 3) {
-                          t.stop()
-                          active.clear()
-                      }
+                      var firstItem = true
                       for (u in items) {
                           val p = profileFor(u.name)
                           val v = p.voice ?: narrator.voice
                           if (v != null) t.setVoice(v)
                           t.setPitch(p.pitch)
-                          t.setSpeechRate(minOf(2.6f, 1.5f + 0.25f * active.size))
-                          val id = "u" + System.nanoTime()
-                          active.add(id)
-                          t.speak(u.text, TextToSpeech.QUEUE_ADD, null, id)
+                          t.setSpeechRate(speechRate)
+                          val mode = if (firstItem) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                          firstItem = false
+                          t.speak(u.text, mode, null, "u" + System.nanoTime())
                       }
                   }
               }
