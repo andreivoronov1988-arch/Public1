@@ -797,7 +797,7 @@ jobs:
                   }
                   val out = ArrayList<Utt>()
                   for (u in res) {
-                      u.text = u.text.trim()
+                      u.text = u.text.replace(Regex("[^\\p{L}\\p{N}\\s]"), " ").replace(Regex("\\s+"), " ").trim()
                       if (u.text.count { it.isLetter() } >= 2) out.add(u)
                   }
                   return out
