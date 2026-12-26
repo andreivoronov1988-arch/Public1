@@ -400,6 +400,7 @@ jobs:
               @Volatile private var paused = false
               @Volatile private var filterOn = true
               @Volatile private var fastMode = true
+              @Volatile private var hq = true
               private var locked = false
               private var started = false
               private var lastSpoken = ""
@@ -584,6 +585,11 @@ jobs:
                       fastMode = !fastMode
                       b.text = if (fastMode) "Режим: быстро" else "Режим: точно"
                   })
+                  p.addView(makeBtn("Точность: высокая") { b ->
+                      hq = !hq
+                      lastHash = 0
+                      b.text = if (hq) "Точность: высокая" else "Точность: обычная"
+                  })
                   p.addView(makeBtn("Стоп") { _ -> stopSelf() })
 
                   val plp = WindowManager.LayoutParams(
@@ -644,7 +650,8 @@ jobs:
               private fun initTess() {
                   if (sharedTess != null) return
                   try {
-                      val dir = File(filesDir, "tessdata")
+                      val base = File(filesDir, "ocr2")
+                      val dir = File(base, "tessdata")
                       dir.mkdirs()
                       val f = File(dir, "rus.traineddata")
                       if (!f.exists() || f.length() < 1000) {
@@ -653,8 +660,9 @@ jobs:
                           }
                       }
                       val api = TessBaseAPI()
-                      if (api.init(filesDir.absolutePath, "rus")) {
+                      if (api.init(base.absolutePath, "rus")) {
                           api.setPageSegMode(6)
+                          api.setVariable("user_defined_dpi", "300")
                           sharedTess = api
                       } else {
                           toast("Не удалось запустить распознавание текста")
@@ -709,8 +717,15 @@ jobs:
                   }
                   val crop = Bitmap.createBitmap(full, l, t, w, h)
                   full.recycle()
-                  val prepared = if (filterOn) binarize(crop) else crop
-                  if (prepared !== crop) crop.recycle()
+                  val scaleF = if (hq) minOf(2.0f, 2400f / w) else 1.0f
+                  val src = if (scaleF > 1.05f) {
+                      Bitmap.createScaledBitmap(crop, (w * scaleF).toInt(), (h * scaleF).toInt(), true)
+                  } else {
+                      crop
+                  }
+                  if (src !== crop) crop.recycle()
+                  val prepared = if (filterOn) binarize(src) else src
+                  if (prepared !== src) src.recycle()
 
                   val pw = prepared.width
                   val ph = prepared.height
@@ -734,15 +749,22 @@ jobs:
               private fun binarize(src: Bitmap): Bitmap {
                   val w = src.width
                   val h = src.height
+                  val pad = 20
+                  val ow = w + 2 * pad
+                  val oh = h + 2 * pad
                   val px = IntArray(w * h)
                   src.getPixels(px, 0, w, 0, 0, w, h)
-                  for (i in px.indices) {
-                      val c = px[i]
-                      val lum = (Color.red(c) * 299 + Color.green(c) * 587 + Color.blue(c) * 114) / 1000
-                      px[i] = if (lum > 170) Color.BLACK else Color.WHITE
+                  val outPx = IntArray(ow * oh)
+                  java.util.Arrays.fill(outPx, Color.WHITE)
+                  for (y in 0 until h) {
+                      for (x in 0 until w) {
+                          val c = px[y * w + x]
+                          val lum = (Color.red(c) * 299 + Color.green(c) * 587 + Color.blue(c) * 114) / 1000
+                          outPx[(y + pad) * ow + x + pad] = if (lum > 170) Color.BLACK else Color.WHITE
+                      }
                   }
-                  val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                  out.setPixels(px, 0, w, 0, 0, w, h)
+                  val out = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888)
+                  out.setPixels(outPx, 0, ow, 0, 0, ow, oh)
                   return out
               }
 
@@ -899,7 +921,7 @@ jobs:
 
       - name: Download Russian OCR data
         run: |
-          curl -fL -o app/src/main/assets/rus.traineddata https://github.com/tesseract-ocr/tessdata_fast/raw/main/rus.traineddata
+          curl -fL -o app/src/main/assets/rus.traineddata https://github.com/tesseract-ocr/tessdata_best/raw/main/rus.traineddata || curl -fL -o app/src/main/assets/rus.traineddata https://github.com/tesseract-ocr/tessdata_fast/raw/main/rus.traineddata
           ls -la app/src/main/assets
 
       - name: Build APK
